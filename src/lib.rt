@@ -1,0 +1,199 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-sparse`: Pure-Rattle Sparse Matrix Algebra (`COO`/`CSR`) & Conjugate Gradient Solver.
+//!
+//! Zero external dependencies, zero `unsafe`:
+//! - Coordinate builder (`CooMatrix`) coalescing duplicates into Compressed Sparse Row (`CsrMatrix`)
+//! - Sparse Matrix-Vector product (`spmv`), CSR Transpose (`transpose`), and Sparse-Sparse product (`spmm`)
+//! - Iterative Conjugate Gradient solver (`cg_solve`) for Symmetric Positive-Definite (SPD) linear systems.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use std::collections::BTreeMap;
+use std::vec::Vec;
+
+/// Coordinate-list sparse matrix builder (`(row, col, value)` triplets).
+#[derive(Clone, Debug)]
+pub struct CooMatrix {
+    pub rows: usize,
+    pub cols: usize,
+    pub entries: Vec<(usize, usize, f64)>,
+}
+
+impl CooMatrix {
+    pub fn new(rows: usize, cols: usize) -> CooMatrix {
+        CooMatrix {
+            rows,
+            cols,
+            entries: Vec::new(),
+        }
+    }
+
+    pub fn push(&mut self, r: usize, c: usize, v: f64) {
+        if r < self.rows && c < self.cols && v != 0.0 {
+            self.entries.push((r, c, v));
+        }
+    }
+
+    /// Converts triplets to canonical sorted CSR format, summing duplicate `(row, col)` entries.
+    pub fn to_csr(&self) -> CsrMatrix {
+        let mut by_row: Vec<BTreeMap<usize, f64>> = vec![BTreeMap::new(); self.rows];
+        for &(r, c, v) in &self.entries {
+            *by_row[r].entry(c).or_insert(0.0) += v;
+        }
+        let mut row_ptr = Vec::with_capacity(self.rows + 1);
+        let mut col_idx = Vec::new();
+        let mut values = Vec::new();
+        row_ptr.push(0);
+        for row_map in by_row {
+            for (c, v) in row_map {
+                if v != 0.0 {
+                    col_idx.push(c);
+                    values.push(v);
+                }
+            }
+            row_ptr.push(values.len());
+        }
+        CsrMatrix {
+            rows: self.rows,
+            cols: self.cols,
+            row_ptr,
+            col_idx,
+            values,
+        }
+    }
+}
+
+/// Compressed Sparse Row (`CSR`) matrix.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CsrMatrix {
+    pub rows: usize,
+    pub cols: usize,
+    pub row_ptr: Vec<usize>,
+    pub col_idx: Vec<usize>,
+    pub values: Vec<f64>,
+}
+
+impl CsrMatrix {
+    pub fn nnz(&self) -> usize {
+        self.values.len()
+    }
+
+    /// Computes `y = A * x` in $O(\text{nnz})$.
+    pub fn spmv(&self, x: &[f64]) -> Option<Vec<f64>> {
+        if x.len() != self.cols {
+            return None;
+        }
+        let mut y = vec![0.0f64; self.rows];
+        for r in 0..self.rows {
+            let mut sum = 0.0f64;
+            for idx in self.row_ptr[r]..self.row_ptr[r + 1] {
+                sum += self.values[idx] * x[self.col_idx[idx]];
+            }
+            y[r] = sum;
+        }
+        Some(y)
+    }
+
+    /// Computes the CSR transpose $A^T$.
+    pub fn transpose(&self) -> CsrMatrix {
+        let mut coo = CooMatrix::new(self.cols, self.rows);
+        for r in 0..self.rows {
+            for idx in self.row_ptr[r]..self.row_ptr[r + 1] {
+                coo.push(self.col_idx[idx], r, self.values[idx]);
+            }
+        }
+        coo.to_csr()
+    }
+
+    /// Computes sparse matrix-matrix product $C = A \cdot B$.
+    pub fn spmm(&self, rhs: &CsrMatrix) -> Option<CsrMatrix> {
+        if self.cols != rhs.rows {
+            return None;
+        }
+        let mut coo = CooMatrix::new(self.rows, rhs.cols);
+        for r in 0..self.rows {
+            for idx_a in self.row_ptr[r]..self.row_ptr[r + 1] {
+                let k = self.col_idx[idx_a];
+                let a_rk = self.values[idx_a];
+                for idx_b in rhs.row_ptr[k]..rhs.row_ptr[k + 1] {
+                    coo.push(r, rhs.col_idx[idx_b], a_rk * rhs.values[idx_b]);
+                }
+            }
+        }
+        Some(coo.to_csr())
+    }
+
+    /// Solves Symmetric Positive-Definite system $A x = b$ using Conjugate Gradient.
+    pub fn cg_solve(&self, b: &[f64], tol: f64, max_iter: usize) -> Option<Vec<f64>> {
+        if self.rows != self.cols || b.len() != self.rows {
+            return None;
+        }
+        let n = self.rows;
+        let mut x = vec![0.0f64; n];
+        let mut r = b.to_vec();
+        let mut p = r.clone();
+        let mut rs_old: f64 = r.iter().map(|v| v * v).sum();
+        let tol2 = tol * tol;
+        if rs_old <= tol2 {
+            return Some(x);
+        }
+        for _ in 0..max_iter {
+            let ap = self.spmv(&p)?;
+            let denom: f64 = p.iter().zip(ap.iter()).map(|(pi, api)| pi * api).sum();
+            if denom.abs() < 1e-18 {
+                break;
+            }
+            let alpha = rs_old / denom;
+            for i in 0..n {
+                x[i] += alpha * p[i];
+                r[i] -= alpha * ap[i];
+            }
+            let rs_new: f64 = r.iter().map(|v| v * v).sum();
+            if rs_new <= tol2 {
+                return Some(x);
+            }
+            let beta = rs_new / rs_old;
+            for i in 0..n {
+                p[i] = r[i] + beta * p[i];
+            }
+            rs_old = rs_new;
+        }
+        Some(x)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn csr_spmv_transpose_spmm_and_conjugate_gradient_solver() {
+        // SPD tridiagonal 3x3 matrix:
+        // [4, -1, 0; -1, 4, -1; 0, -1, 4]
+        let mut coo = CooMatrix::new(3, 3);
+        coo.push(0, 0, 2.0);
+        coo.push(0, 0, 2.0); // duplicate coalesces to 4.0
+        coo.push(0, 1, -1.0);
+        coo.push(1, 0, -1.0);
+        coo.push(1, 1, 4.0);
+        coo.push(1, 2, -1.0);
+        coo.push(2, 1, -1.0);
+        coo.push(2, 2, 4.0);
+
+        let a = coo.to_csr();
+        assert_eq!(a.nnz(), 7);
+        assert_eq!(a.transpose(), a);
+
+        let b = vec![3.0, 2.0, 3.0]; // Exact solution is x = [1, 1, 1]
+        let x = a.cg_solve(&b, 1e-10, 32).unwrap();
+        for &xi in &x {
+            assert!((xi - 1.0).abs() < 1e-8);
+        }
+
+        let a2 = a.spmm(&a).unwrap();
+        let y = a2.spmv(&[1.0, 1.0, 1.0]).unwrap();
+        assert_eq!(y, vec![10.0, 2.0, 10.0]);
+    }
+}

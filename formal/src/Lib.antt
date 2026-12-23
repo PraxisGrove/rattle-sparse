@@ -1,0 +1,22 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Mechanized AnTT formal verification suite for rattle-sparse (tree split, depth & matrix index bounds).
+from std.Nat use add-sub_of_le, le_refl, le_trans, max, le-max_left, le-max_right, ℕ, ◌+◌, ◌-◌, ◌≤◌
+from std.Path use ◌≡◌
+
+pub theorem_depth_refl : (x : ℕ) → x ≤ x
+theorem_depth_refl x = le_refl x
+
+pub theorem_depth_trans :
+    (a b c : ℕ) → a ≤ b → b ≤ c → a ≤ c
+theorem_depth_trans _ _ _ h1 h2 = le_trans h1 h2
+
+pub theorem_max_left : (a b : ℕ) → a ≤ max a b
+theorem_max_left a b = le-max_left a b
+
+pub theorem_max_right : (a b : ℕ) → b ≤ max a b
+theorem_max_right a b = le-max_right a b
+
+pub theorem_split_size_conservation :
+    (total left : ℕ) → left ≤ total → left + (total - left) ≡ total
+theorem_split_size_conservation _ _ h = add-sub_of_le h

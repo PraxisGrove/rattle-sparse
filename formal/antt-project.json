@@ -1,0 +1,6 @@
+{
+  "name": "rattle_sparse_formal",
+  "mounts": {
+    "std": "../.antt-std"
+  }
+}
